@@ -1,6 +1,6 @@
 # Concurrency Concepts Behind This Project
 
-This document explains the key computer science concepts this project demonstrates — written so anyone can understand them, not just engineers.
+This document explains the computer science behind the scheduler, written so anyone can follow it, not just engineers. Each concept points to where it lives in the code.
 
 ---
 
@@ -8,183 +8,250 @@ This document explains the key computer science concepts this project demonstrat
 
 Imagine you have 1,000 tasks to process (resize images, send emails, crunch numbers). Two naive approaches:
 
-**Option A — Run them one at a time:**
+**Option A: run them one at a time.**
 Task 1 finishes → Task 2 starts → Task 3 starts...
 Simple, but painfully slow. If each task takes 1 second, 1,000 tasks take 1,000 seconds (~17 minutes).
 
-**Option B — Spawn one thread per task:**
-Start all 1,000 tasks simultaneously on 1,000 threads.
-Fast, but catastrophic — threads consume memory and CPU. 1,000 threads will crash most systems.
+**Option B: spawn one thread per task.**
+Start all 1,000 tasks at once on 1,000 threads.
+Fast, but catastrophic: threads cost memory and CPU, and 1,000 of them will bring most systems to their knees.
 
-**The solution — a thread pool:**
-Create a fixed, small number of worker threads (say 4). Tasks go into a shared queue. Workers pull tasks off and execute them. When a worker finishes, it grabs the next task immediately. 4 threads efficiently churn through 1,000 tasks without overwhelming the system.
+**The solution: a thread pool.**
+Create a small, fixed number of worker threads (say 4). Tasks go into a shared queue. Workers pull tasks off and run them, and when a worker finishes it grabs the next one. Four threads churn through 1,000 tasks without overwhelming the machine.
 
-This is how real production systems work — it's the same idea behind Java's `ExecutorService`, web server request handling, and background job systems.
+This is how real systems work: Java's `ExecutorService`, web servers handling requests, database connection pools, and background job systems all use the same idea.
 
 ---
 
 ## Concept 1: Threads
 
-A **thread** is an independent path of execution inside a program. Multiple threads run concurrently — your computer switches between them rapidly (or runs them truly in parallel on multi-core CPUs), making it appear they're all running at the same time.
+A **thread** is an independent path of execution inside a program. Several threads run concurrently: the computer switches between them rapidly, or runs them truly in parallel on multiple CPU cores.
 
-In this project: we create 3 worker threads when the scheduler starts. All three run simultaneously, each picking up tasks independently.
+In this project, `new JobScheduler(3)` starts 3 worker threads. Each runs the same loop (`workerLoop`): take a task, run it, repeat.
 
 ---
 
-## Concept 2: The Race Condition Problem
+## Concept 2: Race Conditions and Locks
 
-**The hard part of concurrency:** when multiple threads share the same data, things go wrong in subtle ways.
+**The hard part of concurrency:** when several threads share data, things go wrong in subtle ways.
 
-Imagine two workers (Thread A and Thread B) trying to grab the next task from the queue at the same instant:
+Imagine two workers grabbing the next task from the queue at the same instant:
 
 ```
 Thread A reads: "next task is Task-5"
 Thread B reads: "next task is Task-5"   ← same task!
 Thread A removes Task-5
-Thread B removes Task-5                 ← already gone → crash or duplicate execution
+Thread B removes Task-5                 ← already gone → crash, or the task runs twice
 ```
 
-This is a **race condition** — the result depends on the exact timing of two threads, which is unpredictable. These bugs are notoriously hard to find because they only appear occasionally, under specific timing conditions.
+This is a **race condition**: the result depends on the exact timing of two threads. These bugs are notoriously hard to find because they only show up occasionally.
 
-**How we solve it — a lock (mutual exclusion):**
-
-We designate a `lock` object. Any code that touches the shared queue must first acquire this lock:
+**The fix is a lock (mutual exclusion).** Any code touching the shared queues must hold the lock first:
 
 ```java
-synchronized(lock) {
-    // Only ONE thread can be here at a time
-    task = taskQueue.poll();
+lock.lock();
+try {
+    // only ONE thread can be in here at a time
+    task = ready.poll();
+} finally {
+    lock.unlock();   // always released, even if an exception is thrown
 }
 ```
 
-When Thread A enters the `synchronized` block, it "holds" the lock. Thread B tries to enter but is forced to wait until Thread A exits. This guarantees only one thread touches the queue at a time — no race condition.
+Version 1 used Java's built-in `synchronized` keyword. Version 2 uses a `ReentrantLock`, which does the same job and adds the **condition variables** in the next concept.
 
-This pattern is called **mutual exclusion** (mutex). It's one of the most fundamental concepts in concurrent programming.
+**One important rule:** a task is always *run* after the lock is released. If a worker held the lock while running a 10-second task, every other worker would be stuck waiting for 10 seconds.
 
 ---
 
-## Concept 3: The Busy-Waiting Problem
+## Concept 3: Waiting Without Wasting CPU (Condition Variables)
 
-When there are no tasks in the queue, what should a worker do?
+When there is nothing to do, what should a worker do?
 
-**The naive approach — busy-waiting (spin loop):**
+**The naive approach, busy-waiting:**
 ```java
-while (taskQueue.isEmpty()) {
-    // just keep checking...
+while (queue.isEmpty()) {
+    // keep checking... and checking... and checking
 }
 ```
-This works, but it burns **100% CPU** while doing nothing useful. All 3 workers spinning in empty loops wastes your entire processor.
+This burns **100% of a CPU core** doing nothing useful.
 
-**The better approach — wait and notify:**
+**The right approach: sleep until told there is work.**
 
-Instead of spinning, an idle worker calls `lock.wait()`:
+A `Condition` is a waiting room attached to a lock:
+
 ```java
-synchronized(lock) {
-    while (taskQueue.isEmpty()) {
-        lock.wait();    // go to sleep, release the lock, use ~0% CPU
-    }
-}
+Condition workAvailable = lock.newCondition();
+
+// worker, with no work:
+workAvailable.await();        // release the lock, sleep, re-acquire the lock on waking
+
+// submit(), after adding a task:
+workAvailable.signal();       // wake one sleeping worker
 ```
 
-`wait()` does three things atomically:
-1. Releases the lock (so other threads can add tasks)
-2. Puts the worker thread to sleep
-3. The worker stays asleep until someone calls `lock.notify()`
+`await()` releases the lock and puts the thread to sleep **as one atomic step**. That matters: if it released the lock first and then went to sleep, a `signal()` could slip in between and be lost, leaving the worker asleep with work waiting (a **lost wake-up**).
 
-When `submit()` adds a new task:
-```java
-synchronized(lock) {
-    taskQueue.offer(task);
-    lock.notify();    // wake one sleeping worker
-}
-```
+Workers also always re-check the queue in a `while` loop after waking, because a thread can wake without being signalled (a "spurious wake-up"), or another worker may have taken the task first.
 
-The sleeping worker wakes up, re-acquires the lock, and processes the task. CPU usage while idle: effectively **zero**.
+**Why `ReentrantLock` + `Condition` instead of `synchronized` + `wait()`/`notify()`?** They are the same idea, but a `ReentrantLock` can have several separate conditions. This scheduler uses two: `workAvailable` (for workers) and `terminated` (for threads waiting on shutdown). With `wait()`/`notify()` there is only one waiting room per object, so `notifyAll()` ends up waking threads that were waiting for something else entirely.
 
 ---
 
 ## Concept 4: The Producer-Consumer Pattern
 
-This project is a classic example of the **producer-consumer pattern** — one of the most important patterns in concurrent programming.
-
 ```
-[Main thread]          [Shared Queue]         [Worker threads]
-  submit(task) ──────→   [ task1 ]  ──────→   Worker-0 runs task
-  submit(task) ──────→   [ task2 ]  ──────→   Worker-1 runs task
-  submit(task) ──────→   [ task3 ]  ──────→   Worker-2 runs task
-   (producer)          (shared buffer)          (consumers)
+[your code]              [queues]               [worker threads]
+  submit(task) ──────→   [ task1 ]  ──────→   worker-0 runs task
+  submit(task) ──────→   [ task2 ]  ──────→   worker-1 runs task
+  submit(task) ──────→   [ task3 ]  ──────→   worker-2 runs task
+   (producer)         (shared buffer)          (consumers)
 ```
 
-- **Producer:** the main thread calling `submit()` — creates tasks and adds them to the queue
-- **Consumer:** the worker threads — remove tasks from the queue and execute them
-- **Shared buffer:** the priority queue — decouples producers from consumers so they run independently
-
-The producer doesn't wait for a worker to be free — it just drops the task in the queue and continues. The consumers don't wait for the producer — they pull whatever is available. The queue acts as a buffer between them.
+- **Producer:** whoever calls `submit()`. It drops the task in the queue and carries on immediately.
+- **Consumers:** the worker threads, which take whatever is available.
+- **Buffer:** the queues decouple the two, so neither waits for the other.
 
 ---
 
-## Concept 5: Priority Scheduling
+## Concept 5: Priority Scheduling, and the Priority Inversion Bug
 
-Not all tasks are equally urgent. A payment processing task shouldn't wait behind a "send newsletter" task.
+Not all tasks are equally urgent: processing a payment shouldn't wait behind "send the newsletter".
 
-We use a **priority queue** (a heap data structure) instead of a plain queue. The priority queue always gives us the most important ready task first, regardless of the order tasks were submitted.
+A **priority queue** (a heap) always hands out the most important task first:
 
 ```
-Submitted order:    LOW (priority 1) → HIGH (priority 10) → MEDIUM (priority 5)
-Execution order:    HIGH (10) → MEDIUM (5) → LOW (1)
+Submitted:   LOW (1) → HIGH (10) → MEDIUM (5)
+Executed:    HIGH (10) → MEDIUM (5) → LOW (1)
 ```
 
-Each task has a priority number — higher means more urgent. The priority queue maintains this ordering automatically.
+**The bug in version 1.** Version 1 used *one* queue sorted by "when may this run" first and priority second. For normal tasks, "when may this run" was simply the moment of submission. So a LOW task submitted at 12:00:00.000 always beat a HIGH task submitted at 12:00:00.005, and priority only mattered for tasks submitted in the very same millisecond. A low-priority task blocking a high-priority one is called **priority inversion**.
+
+**The fix: two queues for two questions.**
+
+| Question | Queue | Ordered by |
+|---|---|---|
+| "May this task run yet?" | delayed queue | due time (earliest first) |
+| "Which runnable task goes first?" | ready queue | priority, then submission order |
+
+When a delayed task's time comes, it moves to the ready queue and competes on priority like everything else.
+
+Equal priorities run in **submission order (FIFO)**. A plain `PriorityQueue` doesn't guarantee that, so every task gets an increasing sequence number used as a tie-breaker.
 
 ---
 
-## Concept 6: Scheduled (Delayed) Tasks
+## Concept 6: Starvation and Aging
 
-Some tasks shouldn't run immediately — "send a reminder email in 2 hours" or "retry this failed request in 30 seconds."
+Strict priority has a dark side. If high-priority tasks keep arriving, a low-priority task can wait **forever**. This is called **starvation**.
 
-Each task carries an `executeAt` timestamp (when it's allowed to run). Workers check:
+**Aging** fixes it: the longer a task waits, the more important it becomes. With an aging interval of 1 second, a priority-0 task that has waited 3 seconds counts as priority 3.
 
 ```java
-if (task.getExecuteAt() <= System.currentTimeMillis()) {
-    // task is due — run it
-} else {
-    // task is scheduled for the future — sleep until then
-    long waitTime = task.getExecuteAt() - System.currentTimeMillis();
-    lock.wait(waitTime);   // sleep for exactly the right duration
-}
+JobScheduler.builder().workers(4).agingInterval(Duration.ofSeconds(1)).build();
 ```
 
-`wait(timeout)` is the same as `wait()` except it automatically wakes after the timeout — no busy-waiting, no imprecise spinning. The worker sleeps exactly until the task is due.
+**The clever part.** A task's effective priority changes every moment, and a heap can't cope with keys that change while items sit inside it. But when you *compare* two tasks A and B:
+
+```
+priorityA + (now − readyA) / interval   vs   priorityB + (now − readyB) / interval
+```
+
+`now` appears on both sides and cancels out. The order depends only on `priority × interval − readySince`, which never changes once the task is ready. So the heap can stay a normal heap. (`JobScheduler.compareReady`)
 
 ---
 
-## Concept 7: Graceful Shutdown
+## Concept 7: Scheduled (Delayed) Tasks
 
-When you call `shutdown()`, you want to:
-1. Stop accepting new tasks
-2. Let currently-running tasks finish
-3. Wake all sleeping workers so they can exit
-4. Wait for all workers to actually stop before returning
+"Send a reminder in 2 hours." "Retry this request in 30 seconds."
 
-This is done with three tools:
-- `volatile boolean running` — a flag visible across all threads instantly (without caching issues)
-- `lock.notifyAll()` — wakes every sleeping worker so they can see `running = false` and exit
-- `worker.join()` — waits for each worker thread to fully finish before `shutdown()` returns
+When only delayed tasks are waiting, a worker sleeps **exactly** until the earliest one is due:
 
-Without graceful shutdown, stopping abruptly could leave tasks half-finished or data in a corrupt state.
+```java
+workAvailable.awaitNanos(nextTask.dueAt - now);
+```
+
+Two details that matter:
+
+- **The new-earliest-task problem.** A worker is asleep until a task due in 10 minutes. Someone schedules a task due in 1 second. Unless something wakes the worker, the 1-second task waits 10 minutes. So when a task becomes the new earliest, the scheduler signals a worker to re-plan its sleep.
+- **Which clock?** `System.currentTimeMillis()` is the wall clock, and it can jump when the computer syncs its time or someone changes it. `System.nanoTime()` only ever moves forward, so it is the right clock for measuring "how long until". Version 1 used the wall clock; version 2 uses `nanoTime`.
 
 ---
 
-## Summary: Why These Concepts Matter
+## Concept 8: Futures, Results and Cancellation
+
+`submit()` returns a **`TaskHandle`**, a promise of a result that may not exist yet (Java calls this a `Future`):
+
+```java
+TaskHandle<Integer> handle = scheduler.submit("sum", () -> 2 + 2);
+handle.get();                            // waits until done, returns 4
+handle.get(1, TimeUnit.SECONDS);         // waits at most 1 second, then TimeoutException
+handle.cancel(true);                     // stop it
+```
+
+Each handle is a small **state machine**: `PENDING → RUNNING → SUCCEEDED | FAILED | CANCELLED`. The last three are final, and every transition happens under the handle's own lock, so a task can never be both cancelled and completed.
+
+**Cancelling a running task is cooperative.** Java cannot safely kill a thread. `cancel(true)` *interrupts* it: blocking calls like `sleep()` or `await()` throw `InterruptedException`, and a task in a busy loop must check `Thread.currentThread().isInterrupted()` itself.
+
+**A subtle bug this avoids:** a worker is reused for the next task, so an interrupt meant for a cancelled task could still be set when the *next* task starts, and that innocent task would see itself interrupted. The worker clears the interrupt flag after every task. (`TaskHandleTest.interruptDoesNotLeakIntoTheNextTask`)
+
+---
+
+## Concept 9: Failures, Retries and Dead Letters
+
+**A worker must survive any task.** Version 1 caught `Exception`, but Java also has `Error` (`AssertionError`, `StackOverflowError`, ...), which is not an `Exception`. One task throwing an `Error` killed its worker thread, and the pool silently shrank. Version 2 catches `Throwable`, the parent of both.
+
+**Retries with exponential backoff.** Many failures are temporary (a timeout, a busy database). Retrying immediately often fails again and adds load to a system that is already struggling. So each retry waits longer than the last: 100 ms, 200 ms, 400 ms, ... up to a cap.
+
+```java
+TaskOptions.named("call-api").withRetry(RetryPolicy.exponential(4, Duration.ofMillis(100)));
+```
+
+The waiting task goes back into the delayed queue, so **the worker is free** to run other work in the meantime.
+
+**Dead letters.** A task that fails every attempt is recorded in `deadLetters()`, so failures can be inspected after the fact instead of vanishing into a log line.
+
+---
+
+## Concept 10: Graceful Shutdown
+
+Two different ways to stop:
+
+| | `shutdown()` | `shutdownNow()` |
+|---|---|---|
+| New tasks | rejected | rejected |
+| Queued tasks | **still run** | discarded (returned to the caller) |
+| Running tasks | finish normally | interrupted |
+| Recurring tasks | stopped | stopped |
+
+`awaitTermination(timeout)` waits for the workers to exit, and `close()` does `shutdown()` and then waits, so the scheduler works in a try-with-resources block.
+
+**The bug in version 1:** shutdown set a flag and workers exited at once, dropping every queued task. Now workers exit only when nothing is left to run. A running task that fails puts its retry back in the queue before its worker checks again, so that worker stays to run it.
+
+---
+
+## Concept 11: Avoiding Deadlock
+
+There are two kinds of lock: the scheduler's lock and each task handle's lock. If thread 1 holds lock A and waits for lock B while thread 2 holds B and waits for A, both wait forever. That is a **deadlock**.
+
+The rule that prevents it is a **fixed lock order**: code may take a handle's lock *while holding* the scheduler's lock, but never the other way round. That's why `TaskHandle.cancel()` releases its own lock before calling back into the scheduler.
+
+---
+
+## Summary
 
 | Concept | Problem it solves |
-|---------|------------------|
-| Thread pool | Efficient concurrency without spawning unlimited threads |
-| Mutual exclusion (lock) | Prevents race conditions on shared data |
-| wait() / notify() | Eliminates busy-waiting — idle threads use ~0% CPU |
-| Producer-consumer pattern | Decouples task creation from task execution |
-| Priority queue | Urgent tasks run before low-priority ones |
-| Timed wait | Precise delayed execution without spinning |
-| Graceful shutdown | Clean termination without data corruption |
+|---|---|
+| Thread pool | Concurrency without unlimited threads |
+| Locks (mutual exclusion) | Race conditions on shared data |
+| Condition variables | Idle threads using no CPU, without lost wake-ups |
+| Producer-consumer | Decoupling task creation from execution |
+| Two queues | Priority inversion between delayed and ready tasks |
+| Aging | Starvation of low-priority work |
+| `nanoTime` + timed waits | Precise delays that survive clock changes |
+| Futures | Getting results, timeouts and cancellation |
+| Catching `Throwable` | A bad task silently shrinking the pool |
+| Exponential backoff | Retry storms against a struggling dependency |
+| Graceful shutdown | Losing queued work when stopping |
+| Lock ordering | Deadlock |
 
-These are the same primitives used inside Java's `ExecutorService`, Python's `ThreadPoolExecutor`, web server request queues, and database connection pools. Understanding them at this level means understanding how concurrent systems work — not just how to call a library that handles it for you.
+These are the same building blocks inside Java's `ExecutorService` and `ScheduledThreadPoolExecutor`, Python's `ThreadPoolExecutor`, and production job queues. Understanding them at this level means understanding how concurrent systems work, not just how to call a library that hides them.
