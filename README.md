@@ -162,6 +162,24 @@ java -cp out com.scheduler.Main
 
 ---
 
+## ⚡ Speed
+
+`Benchmark` has 8 threads submit 1,000,000 tasks with random priorities to 4 workers. Each task only adds one to a counter, so this measures the scheduler's own overhead, not useful work.
+
+| | Median time for 1,000,000 tasks, in three separate runs |
+|---|---|
+| `JobScheduler` | 1.9 s, 2.1 s, 2.0 s |
+| JDK `ThreadPoolExecutor` with a priority queue | 1.0 s, 1.0 s, 0.9 s |
+
+Measured on 25 December 2026 on a cloud VM with 2 CPU cores and Java 21. The JDK's pool is about twice as fast. This scheduler does more for each task (delays, retries, a handle to cancel or wait on it) and guards everything with one lock, the trade-off described under *Known limits*.
+
+```bash
+javac -d out src/main/java/com/scheduler/*.java
+java -cp out com.scheduler.Benchmark
+```
+
+---
+
 ## 🧪 Testing
 
 61 tests in 10 classes. They cover ordering, delays, results and cancellation, failures, retries, recurring jobs, shutdown, input validation, and concurrency stress (8 threads submitting 40,000 tasks, with each checked to run exactly once).
